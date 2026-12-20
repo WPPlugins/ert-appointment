@@ -1,0 +1,1 @@
+function a(){var t;return String(((t=window.ertaAdminData)==null?void 0:t.locale)||"en-US").replace(/_/g,"-")}function r(t){if(!t)return"";const e=new Date(t),n={dateStyle:"medium",timeStyle:"short"};try{return e.toLocaleString(a(),n)}catch{return e.toLocaleString("en-US",n)}}export{a,r as f};

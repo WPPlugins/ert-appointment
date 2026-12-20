@@ -1,0 +1,1 @@
+import{a as e}from"./adminLocale-C-NGw3-U.js";function o(){const t=new Date(Date.now()+6048e5),a=e();try{return new Intl.DateTimeFormat(a,{dateStyle:"long"}).format(t)}catch{return t.toISOString().slice(0,10)}}export{o as s};

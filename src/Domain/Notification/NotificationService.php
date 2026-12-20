@@ -1,0 +1,273 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ERTAppointment\Domain\Notification;
+
+defined( 'ABSPATH' ) || exit;
+
+use ERTAppointment\Domain\Appointment\Appointment;
+use ERTAppointment\Settings\SettingsManager;
+
+/**
+ * Dispatches notifications for appointment lifecycle events.
+ *
+ * Looks up all active notification rules for the given event,
+ * resolves the recipient and channel, renders the template,
+ * and sends via the appropriate channel.
+ *
+ * Extensions can add channels by filtering 'erta_notification_channels'.
+ */
+final class NotificationService {
+
+	/**
+	 * @param ChannelInterface[] $channels
+	 */
+	public function __construct(
+		private readonly array $channels,
+		private readonly TemplateRenderer $templateRenderer,
+		private readonly SettingsManager $settings,
+	) {}
+
+	// -------------------------------------------------------------------------
+	// Public API
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Dispatches all configured notifications for an event.
+	 *
+	 * @param string      $event        e.g. 'appointment_confirmed'
+	 * @param Appointment $appointment
+	 */
+	public function dispatch( string $event, Appointment $appointment ): void {
+		$rules = $this->loadRules( $event );
+
+		foreach ( $rules as $rule ) {
+			$channel = $this->resolveChannel( $rule['channel'] );
+			if ( $channel === null ) {
+				continue;
+			}
+
+			$recipient = $this->resolveRecipient( $rule['recipient_type'], $appointment, (string) ( $rule['channel'] ?? 'email' ) );
+			if ( $recipient === null ) {
+				continue;
+			}
+
+			$rendered = $this->templateRenderer->render(
+				$rule['subject'] ?? '',
+				$rule['body'],
+				$this->buildContext( $appointment )
+			);
+
+			if ( ( $rule['recipient_type'] ?? '' ) === 'customer' ) {
+				$rendered = $this->appendCustomerInfo( $rendered, $appointment );
+			}
+
+			try {
+				$channel->send( $recipient, $rendered['subject'], $rendered['body'] );
+				$this->log( $event, $appointment->id, $rule['channel'], $recipient, 'sent' );
+			} catch ( \Throwable $e ) {
+				$this->log( $event, $appointment->id, $rule['channel'], $recipient, 'failed', $e->getMessage() );
+			}
+		}
+
+		/**
+		 * Fires after all channels have been attempted for this event.
+		 *
+		 * @param string      $event
+		 * @param Appointment $appointment
+		 */
+		do_action( 'erta_notification_dispatched', $event, $appointment );
+	}
+
+	// -------------------------------------------------------------------------
+	// Internals
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Loads active notification template rules from the database.
+	 *
+	 * @return list<array<string, mixed>>
+	 */
+	private function loadRules( string $event ): array {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- intentional read from plugin templates table.
+		return $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT * FROM {$wpdb->prefix}erta_notification_templates
+                 WHERE event_type = %s AND is_active = 1",
+				$event
+			),
+			ARRAY_A
+		) ?: array();
+	}
+
+	/**
+	 * Finds a channel by name from the registered channels list.
+	 */
+	private function resolveChannel( string $name ): ?ChannelInterface {
+		foreach ( $this->channels as $channel ) {
+			if ( $channel->getName() === $name ) {
+				return $channel;
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Resolves the notification recipient address (email or phone).
+	 */
+	private function resolveRecipient( string $type, Appointment $appointment, string $channel = 'email' ): ?string {
+		$recipient = null;
+		if ( $channel === 'email' ) {
+			$recipient = match ( $type ) {
+				'customer' => $appointment->customerEmail ?: null,
+				'admin'    => $this->adminEmail(),
+				default    => null,
+			};
+		}
+
+		/**
+		 * Filters the recipient address of a notification rule.
+		 *
+		 * @param string|null $recipient   Address, or null to skip the rule.
+		 * @param string      $type        Recipient type of the rule.
+		 * @param Appointment $appointment The appointment being notified.
+		 * @param string      $channel     Channel name.
+		 */
+		$recipient = apply_filters( 'erta_notification_recipient', $recipient, $type, $appointment, $channel );
+
+		return is_string( $recipient ) && $recipient !== '' ? $recipient : null;
+	}
+
+	/**
+	 * Admin notification address: Settings → Admin notification email, or the
+	 * site's admin email when it is empty.
+	 */
+	private function adminEmail(): ?string {
+		foreach ( array(
+			(string) $this->settings->get( 'admin_email', '' ),
+			(string) get_option( 'admin_email', '' ),
+		) as $candidate ) {
+			$email = sanitize_email( $candidate );
+			if ( $email !== '' && is_email( $email ) ) {
+				return $email;
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Builds the template context array for placeholder substitution.
+	 *
+	 * @return array<string, string>
+	 */
+	private function buildContext( Appointment $appointment ): array {
+		$config              = $this->settings->configForAppointment( $appointment );
+		$location            = $config->appointmentLocation();
+		$arrivalInstructions = '';
+
+		if ( $config->showArrivalReminder() && $appointment->arrivalBufferMinutes > 0 ) {
+			if ( $location !== '' ) {
+				$arrivalInstructions = sprintf(
+					/* translators: 1: location text, 2: minutes */
+					__( 'You should be at %1$s at least %2$d minutes before your appointment.', 'ert-appointment' ),
+					$location,
+					$appointment->arrivalBufferMinutes
+				);
+			} else {
+				$arrivalInstructions = sprintf(
+					/* translators: %d: minutes */
+					__( 'You should arrive at least %d minutes before your appointment.', 'ert-appointment' ),
+					$appointment->arrivalBufferMinutes
+				);
+			}
+		}
+
+		$context = array(
+			'customer_name'             => $appointment->customerName,
+			'customer_email'            => $appointment->customerEmail,
+			'customer_phone'            => $appointment->customerPhone,
+			'appointment_date'          => $appointment->formattedDate( get_option( 'date_format', 'Y-m-d' ) ),
+			'appointment_time'          => $appointment->formattedTime( get_option( 'time_format', 'H:i' ) ),
+			'appointment_location'      => $location,
+			'arrival_buffer'            => (string) $appointment->arrivalBufferMinutes,
+			'arrival_instructions'      => $arrivalInstructions,
+			'post_booking_instructions' => $config->postBookingInstructions(),
+			'cancellation_reason'       => $appointment->cancellationReason,
+			'notes'                     => $appointment->notes,
+			'site_name'                 => get_bloginfo( 'name' ),
+			'site_url'                  => get_bloginfo( 'url' ),
+			'manage_url'                => \ERTAppointment\Domain\Appointment\ManageLink::url( $appointment ),
+			'booking_url'               => \ERTAppointment\Domain\Appointment\BookingPage::url(),
+			'admin_url'                 => admin_url( 'admin.php?page=erta-appointments&id=' . $appointment->id ),
+		);
+
+		/**
+		 * Filters the placeholder values available to notification templates.
+		 * Extensions can append their own keys.
+		 *
+		 * @param array<string,string>                   $context     Current context array.
+		 * @param \ERTAppointment\Domain\Appointment\Appointment $appointment The appointment being notified.
+		 */
+		return (array) apply_filters( 'erta_template_placeholders', $context, $appointment );
+	}
+
+	private function appendCustomerInfo( array $rendered, Appointment $appointment ): array {
+		$context    = $this->buildContext( $appointment );
+		$extraLines = array();
+
+		if ( ! empty( $context['appointment_location'] ) ) {
+			$extraLines[] = sprintf(
+				/* translators: %s: appointment location */
+				__( 'Location: %s', 'ert-appointment' ),
+				$context['appointment_location']
+			);
+		}
+
+		if ( ! empty( $context['arrival_instructions'] ) ) {
+			$extraLines[] = $context['arrival_instructions'];
+		}
+
+		if ( ! empty( $context['post_booking_instructions'] ) ) {
+			$extraLines[] = $context['post_booking_instructions'];
+		}
+
+		if ( ! empty( $extraLines ) ) {
+			$rendered['body'] .= "\n\n" . implode( "\n", $extraLines );
+		}
+
+		return $rendered;
+	}
+
+	/**
+	 * Writes a delivery record to the notification log.
+	 */
+	private function log(
+		string $event,
+		?int $appointmentId,
+		string $channel,
+		string $recipient,
+		string $status,
+		?string $errorMessage = null
+	): void {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- intentional insert into plugin notification log table.
+		$wpdb->insert(
+			$wpdb->prefix . 'erta_notification_logs',
+			array(
+				'appointment_id' => $appointmentId,
+				'channel'        => $channel,
+				'recipient'      => $recipient,
+				'event_type'     => $event,
+				'status'         => $status,
+				'error_message'  => $errorMessage,
+				'sent_at'        => current_time( 'mysql' ),
+			)
+		);
+	}
+}
